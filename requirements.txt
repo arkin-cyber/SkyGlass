@@ -1,0 +1,13 @@
+google-genai>=1.61.0
+PyQt6>=6.7.0
+mss>=9.0.0
+Pillow>=10.0.0
+opencv-python>=4.8.0
+numpy>=1.26.0
+PyAutoGUI>=0.9.54
+pynput>=1.7.7
+pywin32>=306
+pyperclip>=1.8.2
+sounddevice>=0.4.6
+edge-tts>=7.3.0
+soundfile>=0.12.1
