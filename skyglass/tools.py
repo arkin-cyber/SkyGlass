@@ -1,6 +1,8 @@
 """Gemini function declarations and mode-aware system prompts for Skyglass."""
 from __future__ import annotations
 
+from typing import Any
+
 from google.genai import types
 
 
@@ -269,19 +271,87 @@ _GUIDE_NAMES = {
 _ASK_NAMES = {"list_windows", "read_clipboard", "read_file", "ask_user", "done"}
 
 
-def build_tools(mode: str = "do", include_done: bool = True) -> list[types.Tool]:
+def _filter_declarations(mode: str = "do", include_done: bool = True) -> list[types.FunctionDeclaration]:
     if mode == "ask":
         allowed = _ASK_NAMES
     elif mode == "guide":
         allowed = _GUIDE_NAMES
     else:
         allowed = {d.name for d in _ALL_DECLARATIONS}
-
-    decls = [d for d in _ALL_DECLARATIONS if d.name in allowed and (include_done or d.name != "done")]
-    return [types.Tool(function_declarations=decls)]
+    return [d for d in _ALL_DECLARATIONS if d.name in allowed and (include_done or d.name != "done")]
 
 
-def build_system_prompt(mode: str = "do", live: bool = False, custom_instructions: str = "") -> str:
+_JSON_TYPE_MAP = {
+    "OBJECT": "object",
+    "ARRAY": "array",
+    "STRING": "string",
+    "NUMBER": "number",
+    "INTEGER": "integer",
+    "BOOLEAN": "boolean",
+}
+
+
+def _schema_to_json(schema: types.Schema | None) -> dict[str, Any]:
+    if schema is None:
+        return {"type": "object", "properties": {}}
+    raw_type = getattr(schema, "type", None)
+    type_name = getattr(raw_type, "name", None) or str(raw_type or "OBJECT")
+    type_key = type_name.split(".")[-1].upper()
+    out: dict[str, Any] = {"type": _JSON_TYPE_MAP.get(type_key, "object")}
+    desc = getattr(schema, "description", None)
+    if desc:
+        out["description"] = desc
+    props = getattr(schema, "properties", None)
+    if props:
+        out["properties"] = {k: _schema_to_json(v) for k, v in props.items()}
+    elif out["type"] == "object":
+        out["properties"] = {}
+    items = getattr(schema, "items", None)
+    if items is not None:
+        out["items"] = _schema_to_json(items)
+    req = getattr(schema, "required", None)
+    if req:
+        out["required"] = list(req)
+    return out
+
+
+def build_tools(mode: str = "do", include_done: bool = True) -> list[types.Tool]:
+    return [types.Tool(function_declarations=_filter_declarations(mode, include_done))]
+
+
+def build_openai_tools(mode: str = "do", include_done: bool = True) -> list[dict[str, Any]]:
+    """OpenAI Chat Completions tool definitions derived from the single declaration source."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": d.name,
+                "description": d.description or "",
+                "parameters": _schema_to_json(d.parameters),
+            },
+        }
+        for d in _filter_declarations(mode, include_done)
+    ]
+
+
+def build_anthropic_tools(mode: str = "do", include_done: bool = True) -> list[dict[str, Any]]:
+    """Anthropic Messages API tool definitions derived from the single declaration source."""
+    return [
+        {
+            "name": d.name,
+            "description": d.description or "",
+            "input_schema": _schema_to_json(d.parameters),
+        }
+        for d in _filter_declarations(mode, include_done)
+    ]
+
+
+def build_system_prompt(
+    mode: str = "do",
+    live: bool = False,
+    custom_instructions: str = "",
+    provider_label: str = "Gemini",
+) -> str:
     mode_block = {
         "do": (
             "MODE: DO (Full PC Control — SPEED FIRST).\n"
@@ -309,16 +379,17 @@ def build_system_prompt(mode: str = "do", live: bool = False, custom_instruction
 
     style_block = (
         "You are speaking live with the user via real-time audio and video of their Windows desktop. "
-        "Keep spoken replies natural, concise, and helpful — narrate briefly what you're doing while acting, "
-        "and adapt immediately if the user interrupts or changes direction."
+        "ACT FIRST, SPEAK ULTRA-SHORT: Emit tool calls IMMEDIATELY in parallel with a 2-5 word reply "
+        "('Opening Paint now.', 'Done.') — never give a long explanation before acting. "
+        "Adapt immediately if the user interrupts or redirects."
         if live
-        else "You are Skyglass, a fast, careful Windows desktop assistant controlling the PC step by step. "
-        "Include a short `intent` on every tool call so the user can follow along effortlessly. "
-        "When the task is complete, call `done` with a concise summary."
+        else "You are Skyglass, an ultra-fast Windows desktop assistant controlling the PC. "
+        "Keep every `intent` to 2-4 words and every `done` summary to one short sentence (faster output = faster action). "
+        "Call `done` as soon as the task is complete."
     )
 
     prompt = (
-        f"You are Skyglass, a real-time Windows desktop companion powered by Gemini.\n"
+        f"You are Skyglass, a real-time Windows desktop companion powered by {provider_label}.\n"
         f"{style_block}\n\n"
         f"{mode_block}\n\n"
         "COORDINATE SYSTEM:\n"

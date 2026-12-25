@@ -44,7 +44,7 @@ if errorlevel 1 (
 
 echo.
 echo [3/3] Verifying installation (including MP3 neural voice support)...
-python -c "import google.genai, PyQt6.QtWidgets, PyQt6.QtNetwork, mss, PIL, cv2, numpy, pyautogui, pynput, pythoncom, win32com.client, win32con, win32gui, pyperclip, sounddevice, edge_tts, soundfile; assert 'MP3' in soundfile.available_formats(), 'soundfile MP3 codec missing'; print('All libraries ready!')"
+python -c "import google.genai, httpx, PyQt6.QtWidgets, PyQt6.QtNetwork, mss, PIL, cv2, numpy, pyautogui, pynput, pythoncom, win32com.client, win32con, win32gui, pyperclip, sounddevice, edge_tts, soundfile; assert 'MP3' in soundfile.available_formats(), 'soundfile MP3 codec missing'; print('All libraries ready!')"
 if errorlevel 1 (
     echo [ERROR] Verification failed. Try re-running install.bat as a normal user.
     echo.
@@ -57,7 +57,7 @@ echo ========================================
 echo   Setup Complete!
 echo   - Launch:  double-click start.bat (or Skyglass.vbs)
 echo   - Close:   double-click stop.bat (or right-click tray icon -> Quit)
-echo   - API Key: paste your Gemini API key inside Skyglass Settings
+echo   - Provider: pick Gemini, OpenAI, Claude, OpenRouter, Groq, or Ollama in Settings
 echo ========================================
 echo.
 pause

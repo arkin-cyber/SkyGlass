@@ -17,6 +17,7 @@ from typing import Any, Callable
 import pyautogui
 import pyperclip
 
+from skyglass.app_index import resolve_app
 from skyglass.capture import ScreenCapturer, get_active_window_title
 from skyglass.safety import classify_action_risk
 
@@ -472,7 +473,14 @@ class PCController:
             if not self.dry_run:
                 webbrowser.open(target)
             return {"ok": True, "opened": target}
+
+        # Direct existing file/shortcut path or known alias first, then cached Start Menu/App Paths index
         mapped = _APP_ALIASES.get(target.lower(), target)
+        if not os.path.exists(mapped) and not mapped.endswith(":"):
+            resolved = resolve_app(target, allow_fuzzy=True)
+            if resolved is not None:
+                mapped = resolved[1]
+
         if not self.dry_run:
             if mapped.endswith(":"):
                 os.startfile(mapped)
@@ -481,7 +489,7 @@ class PCController:
                     os.startfile(mapped)
                 except OSError:
                     subprocess.Popen(mapped, shell=True)
-            time.sleep(0.15)
+            time.sleep(0.10)
         return {"ok": True, "opened": mapped, "active_window": get_active_window_title()}
 
     def _tool_list_windows(self, args: dict[str, Any]) -> dict[str, Any]:

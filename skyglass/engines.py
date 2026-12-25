@@ -13,6 +13,7 @@ from google.genai import types
 from skyglass.audio import LiveAudioIO
 from skyglass.capture import ScreenCapturer, frames_similar
 from skyglass.controller import PCController
+from skyglass.fastpath import match_fast_action
 from skyglass.tools import build_system_prompt, build_tools
 
 
@@ -20,6 +21,7 @@ from skyglass.tools import build_system_prompt, build_tools
 _NO_THINKING_LEVEL: set[str] = set()
 _NO_THINKING_BUDGET: set[str] = set()
 _NO_MEDIA_RES: set[str] = set()
+_NO_LIVE_SPEED_EXTRAS: set[str] = set()
 
 # Tools that mutate visible app UI and warrant a short frame settle
 _UI_SETTLE_SLOW = {"open_app", "focus_window"}
@@ -48,17 +50,21 @@ def _build_speed_config(model: str, speed_profile: str, sys_prompt: str, tools: 
     kwargs: dict[str, Any] = {
         "system_instruction": sys_prompt,
         "tools": tools,
-        "temperature": 0.1 if speed_profile == "turbo" else 0.2,
+        "temperature": 0.05 if speed_profile == "lightning" else (0.1 if speed_profile == "turbo" else 0.2),
     }
 
-    # Lower thinking latency dramatically on turbo / balanced
-    if speed_profile == "turbo":
+    # Lower thinking latency dramatically on lightning / turbo / balanced
+    if speed_profile in ("lightning", "turbo"):
         if ("2.5-" in low) and model not in _NO_THINKING_BUDGET and "pro" not in low:
             kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         elif ("3." in low or "3-" in low or "4-" in low or "helium" in low or "hydrogen" in low or "neon" in low) and model not in _NO_THINKING_LEVEL:
             kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
         if model not in _NO_MEDIA_RES:
-            kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
+            kwargs["media_resolution"] = (
+                types.MediaResolution.MEDIA_RESOLUTION_LOW
+                if speed_profile == "lightning"
+                else types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
+            )
     elif speed_profile == "balanced":
         if ("3." in low or "3-" in low or "4-" in low or "helium" in low or "hydrogen" in low or "neon" in low) and model not in _NO_THINKING_LEVEL:
             kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
@@ -177,13 +183,34 @@ class AgentEngine:
     def _run(self, prompt: str, audio_wav: bytes | None = None) -> None:
         run_t0 = time.perf_counter()
         try:
+            is_voice = bool(audio_wav)
+            self.emit(EngineEvent("user", "Spoken voice command" if is_voice else prompt, meta={"voice": is_voice}))
+
+            # 0 ms local fast-path for single unambiguous commands (no LLM round-trip!)
+            if self.mode == "do" and not is_voice:
+                fast = match_fast_action(prompt)
+                if fast is not None:
+                    f_tool, f_args, f_label, f_done = fast
+                    self.emit(EngineEvent("status", f"{f_label} (instant)…"))
+                    act_t0 = time.perf_counter()
+                    result = self.controller.execute(f_tool, f_args)
+                    act_ms = (time.perf_counter() - act_t0) * 1000.0
+                    total_ms = (time.perf_counter() - run_t0) * 1000.0
+                    self.emit(
+                        EngineEvent(
+                            "action",
+                            f_label,
+                            meta={"tool": f_tool, "args": f_args, "result": result, "ok": bool(result.get("ok", False)), "ms": act_ms, "fastpath": True},
+                        )
+                    )
+                    self.emit(EngineEvent("done", f_done if result.get("ok") else str(result.get("error", "Failed.")), meta={"ms": total_ms, "fastpath": True}))
+                    return
+
             client = self._client or genai.Client(api_key=self.api_key)
             tools = build_tools(self.mode, include_done=True)
             sys_prompt = build_system_prompt(self.mode, live=False, custom_instructions=self.custom_instructions)
             config = _build_speed_config(self.model, self.speed_profile, sys_prompt, tools)
 
-            is_voice = bool(audio_wav)
-            self.emit(EngineEvent("user", "🎙 Spoken voice command" if is_voice else prompt, meta={"voice": is_voice}))
             cap_t0 = time.perf_counter()
             frame = self.capturer.capture(max_width=self.agent_frame_width, quality=self.jpeg_quality)
             cap_ms = (time.perf_counter() - cap_t0) * 1000.0
@@ -215,87 +242,40 @@ class AgentEngine:
                     return
 
                 step_t0 = time.perf_counter()
-                response, config = self._call_with_retry(client, contents, config, sys_prompt, tools)
-                llm_ms = (time.perf_counter() - step_t0) * 1000.0
+                model_parts, executed_calls, response_parts, finished, settle_s, text_parts, config, llm_ms = (
+                    self._stream_turn(
+                        client,
+                        contents,
+                        config,
+                        sys_prompt,
+                        tools,
+                        step_t0=step_t0,
+                        run_t0=run_t0,
+                        is_voice=is_voice,
+                    )
+                )
                 if self.controller.stopped:
                     self.emit(EngineEvent("status", "Stopped"))
                     return
 
-                candidates = getattr(response, "candidates", None) or []
-                if not candidates or not getattr(candidates[0], "content", None):
+                if not model_parts:
                     self.emit(EngineEvent("error", "Model returned an empty response."))
                     return
 
-                model_content = candidates[0].content
-                contents.append(model_content)
-
-                text_parts = [p.text for p in (model_content.parts or []) if getattr(p, "text", None)]
-                fn_calls = [p.function_call for p in (model_content.parts or []) if getattr(p, "function_call", None)]
+                contents.append(types.Content(role="model", parts=model_parts))
 
                 if text_parts:
                     joined = "\n".join(t.strip() for t in text_parts if t.strip())
                     if joined:
                         self.emit(EngineEvent("assistant", joined, meta={"ms": llm_ms}))
 
-                if not fn_calls:
-                    total_ms = (time.perf_counter() - run_t0) * 1000.0
-                    spoken_fallback = joined if (text_parts and is_voice) else ""
-                    self.emit(EngineEvent("done", f"Finished in {format_ms(total_ms)}.", meta={"ms": total_ms, "voice": is_voice, "speak": spoken_fallback}))
+                if finished:
                     return
 
-                response_parts: list[types.Part] = []
-                finished = False
-                settle_s = 0.0
-                for fc in fn_calls:
-                    if self.controller.stopped:
-                        self.emit(EngineEvent("status", "Stopped"))
-                        return
-                    name = getattr(fc, "name", "")
-                    args = dict(getattr(fc, "args", None) or {})
-                    intent = str(args.pop("intent", "") or "").strip()
-
-                    if name == "done":
-                        total_ms = (time.perf_counter() - run_t0) * 1000.0
-                        summary = str(args.get("summary", "Done."))
-                        self.emit(EngineEvent("done", summary, meta={"ms": total_ms, "voice": is_voice, "speak": summary if is_voice else ""}))
-                        finished = True
-                        break
-                    if name == "ask_user":
-                        question = str(args.get("question", "Could you clarify?"))
-                        self.emit(EngineEvent("ask", question))
-                        finished = True
-                        break
-
-                    if name in _UI_SETTLE_SLOW:
-                        settle_s = max(settle_s, 0.20)
-                    elif name in _UI_SETTLE_FAST:
-                        settle_s = max(settle_s, 0.06)
-
-                    label = intent or _summarize_tool_call(name, args)
-                    self.emit(EngineEvent("status", label))
-                    act_t0 = time.perf_counter()
-                    result = self.controller.execute(name, args)
-                    act_ms = (time.perf_counter() - act_t0) * 1000.0
-                    self.emit(
-                        EngineEvent(
-                            "action",
-                            label,
-                            meta={
-                                "tool": name,
-                                "args": args,
-                                "result": result,
-                                "ok": bool(result.get("ok", False)),
-                                "ms": act_ms,
-                                "llm_ms": llm_ms,
-                            },
-                        )
-                    )
-                    response_parts.append(types.Part.from_function_response(name=name, response=result))
-                    if self.controller.stopped:
-                        self.emit(EngineEvent("status", "Stopped"))
-                        return
-
-                if finished:
+                if not executed_calls:
+                    total_ms = (time.perf_counter() - run_t0) * 1000.0
+                    spoken_fallback = "\n".join(t.strip() for t in text_parts if t.strip()) if (text_parts and is_voice) else ""
+                    self.emit(EngineEvent("done", f"Finished in {format_ms(total_ms)}.", meta={"ms": total_ms, "voice": is_voice, "speak": spoken_fallback}))
                     return
 
                 if settle_s > 0:
@@ -308,7 +288,8 @@ class AgentEngine:
                 )
                 response_parts.append(types.Part.from_bytes(data=frame.jpeg_bytes, mime_type="image/jpeg"))
                 contents.append(types.Content(role="user", parts=response_parts))
-                _trim_old_images(contents, keep_last_images=2 if self.speed_profile == "turbo" else 3)
+                keep = 1 if self.speed_profile == "lightning" else (2 if self.speed_profile == "turbo" else 3)
+                _trim_old_images(contents, keep_last_images=keep)
 
             total_ms = (time.perf_counter() - run_t0) * 1000.0
             self.emit(EngineEvent("done", f"Stopped after {self.max_steps} steps ({format_ms(total_ms)}).", meta={"ms": total_ms}))
@@ -320,47 +301,124 @@ class AgentEngine:
         finally:
             self._running = False
 
-    def _call_with_retry(
+    def _stream_turn(
         self,
         client: Any,
         contents: list[Any],
         config: types.GenerateContentConfig,
         sys_prompt: str,
         tools: list[types.Tool],
-    ) -> tuple[Any, types.GenerateContentConfig]:
+        *,
+        step_t0: float,
+        run_t0: float,
+        is_voice: bool,
+    ) -> tuple[list[Any], int, list[types.Part], bool, float, list[str], types.GenerateContentConfig, float]:
+        """Stream response and execute every tool call immediately as its chunk arrives."""
+        has_stream = hasattr(client.models, "generate_content_stream")
         last_exc: Exception | None = None
+
         for attempt in range(3):
             if self.controller.stopped:
                 raise RuntimeError("Stopped by user")
+            model_parts: list[Any] = []
+            response_parts: list[types.Part] = []
+            text_parts: list[str] = []
+            executed = 0
+            finished = False
+            settle_s = 0.0
+            first_chunk_ms: float | None = None
             try:
-                return (
-                    client.models.generate_content(
-                        model=self.model,
-                        contents=contents,
-                        config=config,
-                    ),
-                    config,
+                stream = (
+                    client.models.generate_content_stream(model=self.model, contents=contents, config=config)
+                    if has_stream
+                    else [client.models.generate_content(model=self.model, contents=contents, config=config)]
                 )
+                for chunk in stream:
+                    if first_chunk_ms is None:
+                        first_chunk_ms = (time.perf_counter() - step_t0) * 1000.0
+                    if self.controller.stopped:
+                        break
+                    cands = getattr(chunk, "candidates", None) or []
+                    if not cands or not getattr(cands[0], "content", None):
+                        continue
+                    for part in (cands[0].content.parts or []):
+                        model_parts.append(part)
+                        txt = getattr(part, "text", None)
+                        if txt:
+                            text_parts.append(txt)
+                        fc = getattr(part, "function_call", None)
+                        if fc is None:
+                            continue
+                        name = getattr(fc, "name", "")
+                        args = dict(getattr(fc, "args", None) or {})
+                        intent = str(args.pop("intent", "") or "").strip()
+
+                        if name == "done":
+                            total_ms = (time.perf_counter() - run_t0) * 1000.0
+                            summary = str(args.get("summary", "Done."))
+                            self.emit(EngineEvent("done", summary, meta={"ms": total_ms, "voice": is_voice, "speak": summary if is_voice else ""}))
+                            finished = True
+                            break
+                        if name == "ask_user":
+                            question = str(args.get("question", "Could you clarify?"))
+                            self.emit(EngineEvent("ask", question))
+                            finished = True
+                            break
+
+                        if name in _UI_SETTLE_SLOW:
+                            settle_s = max(settle_s, 0.16)
+                        elif name in _UI_SETTLE_FAST:
+                            settle_s = max(settle_s, 0.05)
+
+                        label = intent or _summarize_tool_call(name, args)
+                        self.emit(EngineEvent("status", label))
+                        act_t0 = time.perf_counter()
+                        result = self.controller.execute(name, args)
+                        act_ms = (time.perf_counter() - act_t0) * 1000.0
+                        executed += 1
+                        self.emit(
+                            EngineEvent(
+                                "action",
+                                label,
+                                meta={
+                                    "tool": name,
+                                    "args": args,
+                                    "result": result,
+                                    "ok": bool(result.get("ok", False)),
+                                    "ms": act_ms,
+                                    "ttft_ms": first_chunk_ms,
+                                },
+                            )
+                        )
+                        response_parts.append(types.Part.from_function_response(name=name, response=result))
+                        if self.controller.stopped:
+                            break
+                    if finished or self.controller.stopped:
+                        break
+                llm_ms = (time.perf_counter() - step_t0) * 1000.0
+                return model_parts, executed, response_parts, finished, settle_s, text_parts, config, llm_ms
             except Exception as exc:
                 last_exc = exc
                 low = str(exc).lower()
-                # Gracefully strip unsupported turbo params once and cache per model
-                if "thinking" in low or "budget" in low or "level" in low:
-                    if getattr(config, "thinking_config", None) is not None:
-                        _NO_THINKING_LEVEL.add(self.model)
-                        _NO_THINKING_BUDGET.add(self.model)
-                        config = _build_speed_config(self.model, self.speed_profile, sys_prompt, tools)
+                # Do not retry if we already executed real desktop actions during this stream
+                if executed == 0:
+                    if "thinking" in low or "budget" in low or "level" in low:
+                        if getattr(config, "thinking_config", None) is not None:
+                            _NO_THINKING_LEVEL.add(self.model)
+                            _NO_THINKING_BUDGET.add(self.model)
+                            config = _build_speed_config(self.model, self.speed_profile, sys_prompt, tools)
+                            continue
+                    if "media_resolution" in low or "mediaresolution" in low:
+                        if getattr(config, "media_resolution", None) is not None:
+                            _NO_MEDIA_RES.add(self.model)
+                            config = _build_speed_config(self.model, self.speed_profile, sys_prompt, tools)
+                            continue
+                    transient = any(tok in low for tok in ("429", "503", "500", "timeout", "temporar", "rate"))
+                    if transient and attempt < 2:
+                        self.emit(EngineEvent("status", f"Retrying API ({attempt + 2}/3)…"))
+                        time.sleep(0.5 * (attempt + 1))
                         continue
-                if "media_resolution" in low or "mediaresolution" in low:
-                    if getattr(config, "media_resolution", None) is not None:
-                        _NO_MEDIA_RES.add(self.model)
-                        config = _build_speed_config(self.model, self.speed_profile, sys_prompt, tools)
-                        continue
-                transient = any(tok in low for tok in ("429", "503", "500", "timeout", "temporar", "rate"))
-                if not transient or attempt == 2:
-                    raise
-                self.emit(EngineEvent("status", f"Retrying API ({attempt + 2}/3)…"))
-                time.sleep(0.6 * (attempt + 1))
+                raise
         raise last_exc  # type: ignore[misc]
 
 
@@ -417,6 +475,7 @@ class LiveEngine:
         self._audio_io: LiveAudioIO | None = None
         self._last_thumb: Any = None
         self._last_sent_at: float = 0.0
+        self._tool_busy: bool = False
 
     @property
     def running(self) -> bool:
@@ -504,23 +563,32 @@ class LiveEngine:
             api_key=self.api_key,
             http_options={"api_version": "v1beta"},
         )
-        config = types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            speech_config=types.SpeechConfig(
+        config_kwargs: dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "speech_config": types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice)
                 )
             ),
-            system_instruction=build_system_prompt(
+            "system_instruction": build_system_prompt(
                 self.mode, live=True, custom_instructions=self.custom_instructions
             ),
-            tools=build_tools(self.mode, include_done=False),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-            context_window_compression=types.ContextWindowCompressionConfig(
+            "tools": build_tools(self.mode, include_done=False),
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+            "context_window_compression": types.ContextWindowCompressionConfig(
                 sliding_window=types.SlidingWindow()
             ),
-        )
+        }
+        if self.model not in _NO_LIVE_SPEED_EXTRAS:
+            config_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_LOW
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            config_kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    silence_duration_ms=450
+                )
+            )
+        config = types.LiveConnectConfig(**config_kwargs)
 
         self._audio_io = LiveAudioIO(
             on_mic_chunk=self._on_mic_chunk,
@@ -530,24 +598,39 @@ class LiveEngine:
         if not audio_ok and audio_msg:
             self.emit(EngineEvent("status", audio_msg))
 
-        async with client.aio.live.connect(model=self.model, config=config) as session:
-            self.emit(EngineEvent("live_state", "live"))
-            self.emit(EngineEvent("status", "Live • listening & watching screen"))
+        try:
+            async with client.aio.live.connect(model=self.model, config=config) as session:
+                await self._run_live_tasks(session)
+        except Exception as exc:
+            low = str(exc).lower()
+            if self.model not in _NO_LIVE_SPEED_EXTRAS and any(tok in low for tok in ("thinking", "media_resolution", "realtime_input", "invalid", "unsupported", "unknown")):
+                _NO_LIVE_SPEED_EXTRAS.add(self.model)
+                for k in ("media_resolution", "thinking_config", "realtime_input_config"):
+                    config_kwargs.pop(k, None)
+                config = types.LiveConnectConfig(**config_kwargs)
+                async with client.aio.live.connect(model=self.model, config=config) as session:
+                    await self._run_live_tasks(session)
+            else:
+                raise
 
-            tasks = [
-                asyncio.create_task(self._pump_mic(session)),
-                asyncio.create_task(self._pump_screen(session)),
-                asyncio.create_task(self._pump_text(session)),
-                asyncio.create_task(self._receive_loop(session)),
-                asyncio.create_task(self._stop_async.wait()),
-            ]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
-            for t in done:
-                exc = t.exception() if not t.cancelled() else None
-                if exc:
-                    raise exc
+    async def _run_live_tasks(self, session: Any) -> None:
+        self.emit(EngineEvent("live_state", "live"))
+        self.emit(EngineEvent("status", "Live • listening & watching screen"))
+
+        tasks = [
+            asyncio.create_task(self._pump_mic(session)),
+            asyncio.create_task(self._pump_screen(session)),
+            asyncio.create_task(self._pump_text(session)),
+            asyncio.create_task(self._receive_loop(session)),
+            asyncio.create_task(self._stop_async.wait()),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+        for t in done:
+            exc = t.exception() if not t.cancelled() else None
+            if exc:
+                raise exc
 
     async def _pump_mic(self, session: Any) -> None:
         assert self._audio_queue is not None
@@ -561,25 +644,25 @@ class LiveEngine:
         interval = 1.0 / self.live_fps
         while not self._stop_async.is_set():  # type: ignore[union-attr]
             t0 = time.monotonic()
-            try:
-                frame = await asyncio.to_thread(
-                    self.capturer.capture,
-                    self.max_frame_width,
-                    self.jpeg_quality,
-                    True,
-                )
-                now = time.monotonic()
-                # Skip identical static frames (send heartbeat every 4s max so model stays fresh)
-                if not frames_similar(self._last_thumb, frame.thumb) or (now - self._last_sent_at) >= 4.0:
-                    self._last_thumb = frame.thumb
-                    self._last_sent_at = now
-                    await session.send_realtime_input(
-                        video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg")
+            if not self._tool_busy:
+                try:
+                    frame = await asyncio.to_thread(
+                        self.capturer.capture,
+                        self.max_frame_width,
+                        self.jpeg_quality,
+                        True,
                     )
-            except Exception:
-                pass
+                    now = time.monotonic()
+                    if not frames_similar(self._last_thumb, frame.thumb) or (now - self._last_sent_at) >= 4.0:
+                        self._last_thumb = frame.thumb
+                        self._last_sent_at = now
+                        await session.send_realtime_input(
+                            video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg")
+                        )
+                except Exception:
+                    pass
             spent = time.monotonic() - t0
-            await asyncio.sleep(max(0.05, interval - spent))
+            await asyncio.sleep(max(0.08, interval - spent))
 
     async def _pump_text(self, session: Any) -> None:
         assert self._text_queue is not None
@@ -632,49 +715,52 @@ class LiveEngine:
 
             tool_call = getattr(resp, "tool_call", None)
             if tool_call and getattr(tool_call, "function_calls", None):
-                if in_buf:
-                    self.emit(EngineEvent("user", "".join(in_buf).strip()))
-                    in_buf.clear()
-                responses: list[types.FunctionResponse] = []
-                for fc in tool_call.function_calls:
-                    name = getattr(fc, "name", "")
-                    call_id = getattr(fc, "id", None)
-                    args = dict(getattr(fc, "args", None) or {})
-                    intent = str(args.pop("intent", "") or "").strip()
-                    label = intent or _summarize_tool_call(name, args)
-                    self.emit(EngineEvent("status", label))
-                    act_t0 = time.perf_counter()
-                    result = await asyncio.to_thread(self.controller.execute, name, args)
-                    act_ms = (time.perf_counter() - act_t0) * 1000.0
-                    self.emit(
-                        EngineEvent(
-                            "action",
-                            label,
-                            meta={
-                                "tool": name,
-                                "args": args,
-                                "result": result,
-                                "ok": bool(result.get("ok", False)),
-                                "ms": act_ms,
-                            },
-                        )
-                    )
-                    responses.append(types.FunctionResponse(id=call_id, name=name, response=result))
-                await session.send_tool_response(function_responses=responses)
-                # Force an immediate fresh frame right after executing actions
-                self._last_thumb = None
+                self._tool_busy = True
                 try:
-                    frame = await asyncio.to_thread(
-                        self.capturer.capture, self.max_frame_width, self.jpeg_quality, True
-                    )
-                    self._last_thumb = frame.thumb
-                    self._last_sent_at = time.monotonic()
-                    await session.send_realtime_input(
-                        video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg")
-                    )
-                except Exception:
-                    pass
-                self.emit(EngineEvent("status", "Live • listening & watching screen"))
+                    if in_buf:
+                        self.emit(EngineEvent("user", "".join(in_buf).strip()))
+                        in_buf.clear()
+                    responses: list[types.FunctionResponse] = []
+                    for fc in tool_call.function_calls:
+                        name = getattr(fc, "name", "")
+                        call_id = getattr(fc, "id", None)
+                        args = dict(getattr(fc, "args", None) or {})
+                        intent = str(args.pop("intent", "") or "").strip()
+                        label = intent or _summarize_tool_call(name, args)
+                        self.emit(EngineEvent("status", label))
+                        act_t0 = time.perf_counter()
+                        result = await asyncio.to_thread(self.controller.execute, name, args)
+                        act_ms = (time.perf_counter() - act_t0) * 1000.0
+                        self.emit(
+                            EngineEvent(
+                                "action",
+                                label,
+                                meta={
+                                    "tool": name,
+                                    "args": args,
+                                    "result": result,
+                                    "ok": bool(result.get("ok", False)),
+                                    "ms": act_ms,
+                                },
+                            )
+                        )
+                        responses.append(types.FunctionResponse(id=call_id, name=name, response=result))
+                    await session.send_tool_response(function_responses=responses)
+                    self._last_thumb = None
+                    try:
+                        frame = await asyncio.to_thread(
+                            self.capturer.capture, self.max_frame_width, self.jpeg_quality, True
+                        )
+                        self._last_thumb = frame.thumb
+                        self._last_sent_at = time.monotonic()
+                        await session.send_realtime_input(
+                            video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg")
+                        )
+                    except Exception:
+                        pass
+                    self.emit(EngineEvent("status", "Live • listening & watching screen"))
+                finally:
+                    self._tool_busy = False
 
 
 def _summarize_tool_call(name: str, args: dict[str, Any]) -> str:

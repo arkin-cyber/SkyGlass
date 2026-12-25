@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (
 
 from google import genai
 
+from skyglass.app_index import warm_app_index
 from skyglass.audio import SpeakerTTS, VoiceCommandRecorder
 from skyglass.capture import (
     ScreenCapturer,
@@ -54,10 +55,19 @@ from skyglass.capture import (
     list_monitors,
     set_window_exclude_from_capture,
 )
-from skyglass.config import NATURAL_VOICES, VOICES, SkyglassConfig, mask_api_key, profile_capture_params
+from skyglass.config import (
+    NATURAL_VOICES,
+    PROVIDER_IDS,
+    PROVIDERS,
+    VOICES,
+    SkyglassConfig,
+    mask_api_key,
+    profile_capture_params,
+)
 from skyglass.controller import OverlayCallbacks, PCController
-from skyglass.engines import AgentEngine, EngineEvent, LiveEngine, discover_models, format_ms
+from skyglass.engines import AgentEngine, EngineEvent, LiveEngine, format_ms
 from skyglass.overlay import DesktopOverlay
+from skyglass.providers import AnthropicEngine, OpenAICompatEngine, discover_provider_models
 from skyglass.startup import create_desktop_shortcut, is_startup_enabled, set_startup_enabled
 
 try:
@@ -479,7 +489,7 @@ class _SignalBridge(QObject):
     arrow_signal = pyqtSignal(float, float, float, float, str, str, float)
     ripple_signal = pyqtSignal(float, float, str)
     clear_signal = pyqtSignal()
-    models_discovered = pyqtSignal(bool, str, list, list)
+    models_discovered = pyqtSignal(str, bool, str, list, list)
     hotkey_toggle_hud = pyqtSignal()
     hotkey_voice_cmd = pyqtSignal()
     hotkey_toggle_live = pyqtSignal()
@@ -518,8 +528,12 @@ class SkyglassHUD(QWidget):
         self._confirm_event = threading.Event()
         self._confirm_result = False
         self._live_state = "off"
-        self._agent_engine: AgentEngine | None = None
+        self._agent_engine: Any = None
         self._live_engine: LiveEngine | None = None
+        self._draft_provider: str = self.cfg.provider
+        self._draft_keys: dict[str, str] = {}
+        self._draft_base_urls: dict[str, str] = {}
+        self._draft_models: dict[str, str] = {}
         self._hotkey_listener = None
         self._cached_client: Any = None
         self._cached_client_key = ""
@@ -579,8 +593,9 @@ class SkyglassHUD(QWidget):
         if enable_hotkeys:
             self._init_hotkeys()
         if enable_hotkeys:
-            # Pre-warm PowerShell session in the background so first shell command runs in ~10 ms
+            # Pre-warm PowerShell session and Windows app index in the background
             self.controller.warm_shell()
+            warm_app_index()
 
     # --- Setup ---
 
@@ -725,7 +740,7 @@ class SkyglassHUD(QWidget):
 
         self._settings_btn = QPushButton("⚙")
         self._settings_btn.setObjectName("IconBtn")
-        self._settings_btn.setToolTip("Settings & Gemini API Key")
+        self._settings_btn.setToolTip("Settings & AI Provider Keys")
         self._settings_btn.setFixedSize(28, 28)
         self._settings_btn.clicked.connect(self._toggle_settings)
         hdr.addWidget(self._settings_btn)
@@ -954,13 +969,39 @@ class SkyglassHUD(QWidget):
             lbl.setStyleSheet("font-size: 10.5px; font-weight: 700; color: #6B7280; letter-spacing: 0.7px; margin-top: 4px;")
             return lbl
 
-        # API Key card
-        lay.addWidget(_section("Gemini API Key"))
+        # AI Provider & API Key card
+        lay.addWidget(_section("AI Provider & API Key"))
         key_card = QFrame()
         key_card.setObjectName("Card")
         kc = QVBoxLayout(key_card)
         kc.setContentsMargins(12, 10, 12, 10)
         kc.setSpacing(7)
+
+        prov_row = QHBoxLayout()
+        prov_row.setSpacing(8)
+        prov_row.addWidget(QLabel("Provider:"))
+        self._provider_combo = QComboBox()
+        for pid in PROVIDER_IDS:
+            self._provider_combo.addItem(str(PROVIDERS[pid]["label"]), pid)
+        self._provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        prov_row.addWidget(self._provider_combo, 1)
+        kc.addLayout(prov_row)
+
+        self._provider_cap_lbl = QLabel("")
+        self._provider_cap_lbl.setStyleSheet("font-size: 11px; color: #374151;")
+        self._provider_cap_lbl.setWordWrap(True)
+        kc.addWidget(self._provider_cap_lbl)
+
+        self._base_url_widget = QWidget()
+        self._base_url_widget.setObjectName("TransparentPane")
+        bu_lay = QHBoxLayout(self._base_url_widget)
+        bu_lay.setContentsMargins(0, 0, 0, 0)
+        bu_lay.setSpacing(6)
+        bu_lay.addWidget(QLabel("Base URL:"))
+        self._base_url_edit = QLineEdit()
+        self._base_url_edit.setPlaceholderText("http://localhost:11434/v1")
+        bu_lay.addWidget(self._base_url_edit, 1)
+        kc.addWidget(self._base_url_widget)
 
         key_row = QHBoxLayout()
         key_row.setSpacing(6)
@@ -1003,10 +1044,16 @@ class SkyglassHUD(QWidget):
         self._agent_model_combo.setEditable(True)
         mc.addWidget(self._agent_model_combo)
 
-        mc.addWidget(QLabel("Live model (real-time voice + screen):"))
+        self._live_model_lbl = QLabel("Live model (Gemini real-time voice + screen):")
+        mc.addWidget(self._live_model_lbl)
         self._live_model_combo = QComboBox()
         self._live_model_combo.setEditable(True)
         mc.addWidget(self._live_model_combo)
+
+        self._live_note_lbl = QLabel("")
+        self._live_note_lbl.setStyleSheet("font-size: 10.5px; color: #6B7280;")
+        self._live_note_lbl.setWordWrap(True)
+        mc.addWidget(self._live_note_lbl)
 
         voice_row = QHBoxLayout()
         voice_row.addWidget(QLabel("Live Gemini voice:"))
@@ -1048,9 +1095,10 @@ class SkyglassHUD(QWidget):
         speed_row = QHBoxLayout()
         speed_row.addWidget(QLabel("Speed profile:"))
         self._speed_combo = QComboBox()
-        self._speed_combo.addItem("Turbo (fastest — minimal thinking)", "turbo")
-        self._speed_combo.addItem("Balanced (low thinking, crisp frames)", "balanced")
-        self._speed_combo.addItem("Deep (full thinking, 1600px frames)", "deep")
+        self._speed_combo.addItem("Lightning (fastest — 896px, LOW res, minimal think)", "lightning")
+        self._speed_combo.addItem("Turbo (fast — 1088px, MEDIUM res, minimal think)", "turbo")
+        self._speed_combo.addItem("Balanced (low thinking, 1280px frames)", "balanced")
+        self._speed_combo.addItem("Deep (slow — full thinking, 1600px frames)", "deep")
         speed_row.addWidget(self._speed_combo, 1)
         cc.addLayout(speed_row)
 
@@ -1092,7 +1140,7 @@ class SkyglassHUD(QWidget):
         self._chk_override = QCheckBox("Pause if I move the mouse (off by default — use Stop hotkey instead)")
         self._chk_smooth = QCheckBox("Smooth mouse glide (slower animations)")
         self._chk_ripples = QCheckBox("Show click ripples & glowing screen frame")
-        self._chk_exclude = QCheckBox("Hide Skyglass from screenshots sent to Gemini")
+        self._chk_exclude = QCheckBox("Hide Skyglass from screenshots sent to AI")
         self._chk_ontop = QCheckBox("Keep Skyglass always on top")
         for chk in (self._chk_override, self._chk_smooth, self._chk_ripples, self._chk_exclude, self._chk_ontop):
             sc.addWidget(chk)
@@ -1147,15 +1195,29 @@ class SkyglassHUD(QWidget):
 
     # --- State & Config binding ---
 
+    def _refresh_display_badge(self) -> None:
+        mon = self.capturer.get_active_monitor()
+        self._display_badge.setText(f"{mon.width}×{mon.height} · {self.cfg.speed_profile.upper()}")
+
     def _apply_config_to_ui(self) -> None:
         self.set_mode(self.cfg.mode, save=False)
         self._refresh_key_badge()
         mon = self.capturer.get_active_monitor()
-        self._display_badge.setText(f"{mon.width}×{mon.height} · {self.cfg.speed_profile.upper()}")
-        self.set_mouse_override(self.cfg.mouse_override_enabled, save=False)
+        self._refresh_display_badge()
 
-        self._api_key_edit.setText(self.cfg.api_key)
-        self._populate_model_combos()
+        # Reset provider drafts from persisted config
+        self._draft_keys = {pid: self.cfg.saved_api_key(pid) for pid in PROVIDER_IDS}
+        self._draft_base_urls = {pid: self.cfg.effective_base_url(pid) for pid in PROVIDER_IDS}
+        self._draft_models = {pid: self.cfg.effective_agent_model(pid) for pid in PROVIDER_IDS}
+        self._draft_provider = self.cfg.provider
+
+        self._provider_combo.blockSignals(True)
+        pidx = self._provider_combo.findData(self.cfg.provider)
+        if pidx >= 0:
+            self._provider_combo.setCurrentIndex(pidx)
+        self._provider_combo.blockSignals(False)
+        self._load_provider_fields(self.cfg.provider)
+
         self._voice_combo.setCurrentText(self.cfg.voice)
         tidx = self._tts_voice_combo.findData(self.cfg.tts_voice)
         if tidx >= 0:
@@ -1189,30 +1251,105 @@ class SkyglassHUD(QWidget):
         self.overlay.set_exclude_from_capture(self.cfg.exclude_from_capture)
         self.overlay.set_monitor(mon)
 
-    def _populate_model_combos(self) -> None:
+    def _stash_provider_draft(self, pid: str) -> None:
+        if pid not in PROVIDERS:
+            return
+        self._draft_keys[pid] = self._api_key_edit.text().strip()
+        self._draft_base_urls[pid] = self._base_url_edit.text().strip()
+        self._draft_models[pid] = self._agent_model_combo.currentText().strip()
+
+    def _on_provider_changed(self, _index: int) -> None:
+        new_pid = str(self._provider_combo.currentData() or "gemini")
+        if new_pid == self._draft_provider:
+            return
+        self._stash_provider_draft(self._draft_provider)
+        self._draft_provider = new_pid
+        self._load_provider_fields(new_pid)
+
+    def _load_provider_fields(self, pid: str) -> None:
+        meta = PROVIDERS.get(pid, PROVIDERS["gemini"])
+        self._provider_cap_lbl.setText(str(meta.get("capability_note", "")))
+        self._base_url_widget.setVisible(bool(meta.get("show_base_url", False)))
+        self._base_url_edit.setPlaceholderText(str(meta.get("default_base_url", "")))
+        self._base_url_edit.setText(self._draft_base_urls.get(pid, self.cfg.effective_base_url(pid)))
+        self._api_key_edit.setPlaceholderText(str(meta.get("key_placeholder", "Paste API key")))
+        self._api_key_edit.setText(self._draft_keys.get(pid, self.cfg.saved_api_key(pid)))
+        btn_lbl = "Test Key && Discover Models" if meta.get("needs_key", True) else "Test Endpoint && Discover Models"
+        self._test_key_btn.setText(btn_lbl)
+        if meta.get("needs_key", True):
+            self._key_test_status.setText("Encrypted locally with Windows DPAPI.")
+        else:
+            self._key_test_status.setText("No API key required for local servers (key field is optional).")
+        self._key_test_status.setStyleSheet("font-size: 11px; color: #6B7280;")
+
+        if pid == "gemini":
+            self._live_note_lbl.setText("")
+            self._live_note_lbl.hide()
+        elif self.cfg.effective_api_key("gemini") or self._draft_keys.get("gemini"):
+            self._live_note_lbl.setText("Live Voice uses your saved Gemini key.")
+            self._live_note_lbl.show()
+        else:
+            self._live_note_lbl.setText("Live Voice requires a Gemini API key (switch Provider → Google Gemini to add one).")
+            self._live_note_lbl.show()
+
+        self._populate_model_combos(pid)
+
+    def _populate_model_combos(self, provider: str | None = None) -> None:
+        pid = provider or self._draft_provider or self.cfg.provider
+        meta = PROVIDERS.get(pid, PROVIDERS["gemini"])
+        current_model = self._draft_models.get(pid, self.cfg.effective_agent_model(pid))
+        discovered = list(self.cfg.provider_discovered_models.get(pid) or [])
+        if pid == "gemini" and not discovered:
+            discovered = list(self.cfg.discovered_agent_models)
+
+        defaults_by_provider = {
+            "gemini": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-helium"],
+            "openai": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
+            "anthropic": ["claude-sonnet-4-20250514", "claude-3-5-haiku-20241022"],
+            "openrouter": ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4", "google/gemini-2.5-flash"],
+            "groq": ["meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct"],
+            "ollama": ["qwen2.5vl", "llama3.2-vision", "llava"],
+            "custom": [],
+        }
+
         self._agent_model_combo.blockSignals(True)
         self._live_model_combo.blockSignals(True)
         self._agent_model_combo.clear()
         self._live_model_combo.clear()
 
         agent_items = list(dict.fromkeys(
-            [self.cfg.agent_model] + self.cfg.discovered_agent_models + ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-helium"]
+            [current_model, str(meta.get("default_model", ""))] + discovered + defaults_by_provider.get(pid, [])
         ))
         live_items = list(dict.fromkeys(
             [self.cfg.live_model] + self.cfg.discovered_live_models + ["gemini-live-1", "gemini-4-live"]
         ))
         self._agent_model_combo.addItems([x for x in agent_items if x])
         self._live_model_combo.addItems([x for x in live_items if x])
-        self._agent_model_combo.setCurrentText(self.cfg.agent_model)
+        self._agent_model_combo.setCurrentText(current_model)
         self._live_model_combo.setCurrentText(self.cfg.live_model)
         self._agent_model_combo.blockSignals(False)
         self._live_model_combo.blockSignals(False)
 
     def _refresh_key_badge(self) -> None:
-        key = self.cfg.effective_api_key()
+        pid = self.cfg.provider
+        meta = PROVIDERS.get(pid, PROVIDERS["gemini"])
+        short = str(meta.get("short", pid))
+        if not meta.get("needs_key", True):
+            self._key_badge.setText(f"● {short} · local")
+            self._key_badge.setStyleSheet(
+                "background: #ECFDF5; border: 1px solid #A7F3D0;"
+                "border-radius: 6px; padding: 2px 8px; color: #065F46; font-size: 11px; font-weight: 600;"
+            )
+            if self._live_state == "off":
+                self._set_orb_state("idle")
+            return
+
+        key = self.cfg.effective_api_key(pid)
         if key:
-            src = self.cfg.api_key_source()
-            self._key_badge.setText(f"● {mask_api_key(key)} · {src}")
+            src = self.cfg.api_key_source(pid)
+            src_short = "enc" if (src == "encrypted" and pid != "gemini") else src
+            prefix = f"{short} · " if pid != "gemini" else ""
+            self._key_badge.setText(f"● {prefix}{mask_api_key(key)} · {src_short}")
             self._key_badge.setStyleSheet(
                 "background: #ECFDF5; border: 1px solid #A7F3D0;"
                 "border-radius: 6px; padding: 2px 8px; color: #065F46; font-size: 11px; font-weight: 600;"
@@ -1220,7 +1357,7 @@ class SkyglassHUD(QWidget):
             if self._live_state == "off":
                 self._set_orb_state("idle")
         else:
-            self._key_badge.setText("● Add Gemini API key")
+            self._key_badge.setText(f"● Add {short} key")
             self._key_badge.setStyleSheet(
                 "background: #FFFBEB; border: 1px solid #FCD34D;"
                 "border-radius: 6px; padding: 2px 8px; color: #92400E; font-size: 11px; font-weight: 600;"
@@ -1441,14 +1578,67 @@ class SkyglassHUD(QWidget):
         if save:
             self.cfg.save()
 
-    def _require_api_key(self) -> str | None:
-        key = self.cfg.effective_api_key()
-        if not key:
-            self._set_status("Add your Gemini API key first", "nokey")
+    def _ensure_provider_ready(self, *, for_voice: bool = False) -> bool:
+        pid = self.cfg.provider
+        meta = PROVIDERS.get(pid, PROVIDERS["gemini"])
+        if not self.cfg.is_provider_ready(pid):
+            if meta.get("needs_key", True):
+                self._set_status(f"Add your {meta['short']} API key first", "nokey")
+            else:
+                self._set_status(f"Enter a Base URL for {meta['short']} first", "nokey")
             self.set_expanded(True)
             self._open_settings(True)
-            return None
-        return key
+            return False
+        if for_voice and not meta.get("supports_stt", False):
+            msg = (
+                f"{meta['label']} has no built-in speech-to-text endpoint. "
+                "Type your command, or switch to Google Gemini, OpenAI, or Groq for Quick Voice Command."
+            )
+            self._set_status("Quick Voice needs Gemini, OpenAI, or Groq", "error")
+            self._add_feed_card("error", msg, accent="#BE123C")
+            self.set_expanded(True)
+            self._open_settings(False)
+            return False
+        return True
+
+    def _create_agent_engine(self) -> Any:
+        pid = self.cfg.provider
+        key = self.cfg.effective_api_key(pid)
+        model = self.cfg.effective_agent_model(pid)
+        base_url = self.cfg.effective_base_url(pid)
+        common = dict(
+            capturer=self.capturer,
+            controller=self.controller,
+            emit=lambda ev: self.bridge.engine_event.emit(ev),
+            mode=self.cfg.mode,
+            speed_profile=self.cfg.speed_profile,
+            max_steps=self.cfg.max_agent_steps,
+            agent_frame_width=self.cfg.agent_frame_width,
+            jpeg_quality=self.cfg.jpeg_quality,
+            custom_instructions=self.cfg.custom_instructions,
+        )
+        if pid == "gemini":
+            return AgentEngine(
+                api_key=key,
+                model=model,
+                client=self._get_warm_client(key),
+                **common,
+            )
+        if pid == "anthropic":
+            return AnthropicEngine(
+                provider=pid,
+                api_key=key,
+                model=model,
+                base_url=base_url,
+                **common,
+            )
+        return OpenAICompatEngine(
+            provider=pid,
+            api_key=key,
+            model=model,
+            base_url=base_url,
+            **common,
+        )
 
     def _run_quick_prompt(self, text: str, mode_hint: str) -> None:
         # Switch visibly to the chip's mode without permanently overwriting the saved default.
@@ -1475,8 +1665,7 @@ class SkyglassHUD(QWidget):
         text = self._prompt_input.text().strip()
         if not text:
             return
-        key = self._require_api_key()
-        if not key:
+        if not self._ensure_provider_ready():
             return
         self._prompt_input.push_history(text)
         self._prompt_input.clear()
@@ -1492,20 +1681,7 @@ class SkyglassHUD(QWidget):
 
         self._set_running_ui(True, live=False)
         self.overlay.set_active_border("#2563EB" if self.cfg.show_click_ripples else "")
-        self._agent_engine = AgentEngine(
-            api_key=key,
-            model=self.cfg.agent_model,
-            capturer=self.capturer,
-            controller=self.controller,
-            emit=lambda ev: self.bridge.engine_event.emit(ev),
-            mode=self.cfg.mode,
-            speed_profile=self.cfg.speed_profile,
-            max_steps=self.cfg.max_agent_steps,
-            agent_frame_width=self.cfg.agent_frame_width,
-            jpeg_quality=self.cfg.jpeg_quality,
-            custom_instructions=self.cfg.custom_instructions,
-            client=self._get_warm_client(key),
-        )
+        self._agent_engine = self._create_agent_engine()
         self._agent_engine.start(text)
 
     def toggle_voice_command(self) -> None:
@@ -1515,8 +1691,7 @@ class SkyglassHUD(QWidget):
             self._set_voice_btn_active(False)
             self._set_status("Processing voice…", "working")
             return
-        key = self._require_api_key()
-        if not key:
+        if not self._ensure_provider_ready(for_voice=True):
             return
         if self._live_engine and self._live_engine.running:
             self._live_engine.stop()
@@ -1558,40 +1733,35 @@ class SkyglassHUD(QWidget):
 
     def _on_voice_wav_ready(self, wav_bytes: bytes) -> None:
         self._set_voice_btn_active(False)
-        key = self._require_api_key()
-        if not key:
+        if not self._ensure_provider_ready(for_voice=True):
             return
         self._set_running_ui(True, live=False)
         self.overlay.set_active_border("#2563EB" if self.cfg.show_click_ripples else "")
-        self._agent_engine = AgentEngine(
-            api_key=key,
-            model=self.cfg.agent_model,
-            capturer=self.capturer,
-            controller=self.controller,
-            emit=lambda ev: self.bridge.engine_event.emit(ev),
-            mode=self.cfg.mode,
-            speed_profile=self.cfg.speed_profile,
-            max_steps=self.cfg.max_agent_steps,
-            agent_frame_width=self.cfg.agent_frame_width,
-            jpeg_quality=self.cfg.jpeg_quality,
-            custom_instructions=self.cfg.custom_instructions,
-            client=self._get_warm_client(key),
-        )
+        self._agent_engine = self._create_agent_engine()
         self._agent_engine.start("", audio_wav=wav_bytes)
 
     def toggle_live(self) -> None:
         if self._live_engine and self._live_engine.running:
             self.stop_all()
             return
-        key = self._require_api_key()
-        if not key:
+        gem_key = self.cfg.effective_api_key("gemini")
+        if not gem_key:
+            msg = (
+                "Live Voice streaming requires a Google Gemini API key (Gemini Live API). "
+                "Open Settings → Google Gemini to save one alongside your current provider, "
+                "or use Speak (Gemini, OpenAI, or Groq)."
+            )
+            self._set_status("Live Voice needs a Gemini API key", "nokey")
+            self._add_feed_card("system", msg, accent="#D97706")
+            self.set_expanded(True)
+            self._open_settings(False)
             return
         if self._agent_engine and self._agent_engine.running:
             self._agent_engine.stop()
         self._set_running_ui(True, live=True)
         self.overlay.set_active_border("#059669" if self.cfg.show_click_ripples else "")
         self._live_engine = LiveEngine(
-            api_key=key,
+            api_key=gem_key,
             model=self.cfg.live_model,
             voice=self.cfg.voice,
             capturer=self.capturer,
@@ -1602,7 +1772,7 @@ class SkyglassHUD(QWidget):
             max_frame_width=self.cfg.max_frame_width,
             jpeg_quality=self.cfg.jpeg_quality,
             custom_instructions=self.cfg.custom_instructions,
-            client=self._get_warm_live_client(key),
+            client=self._get_warm_live_client(gem_key),
         )
         self._live_engine.start()
 
@@ -1642,7 +1812,7 @@ class SkyglassHUD(QWidget):
             btn.style().polish(btn)
         self._live_btn.setText("■ End Live" if (live and running) else "● Live")
         self._pill_live_btn.setText("End" if (live and running) else "Live")
-        self._set_orb_state("live" if (live and running) else ("working" if running else ("idle" if self.cfg.effective_api_key() else "nokey")))
+        self._set_orb_state("live" if (live and running) else ("working" if running else ("idle" if self.cfg.is_provider_ready() else "nokey")))
 
     def _set_orb_state(self, state: str) -> None:
         self._orb.set_state(state)
@@ -1659,40 +1829,71 @@ class SkyglassHUD(QWidget):
     # --- Settings save & key discovery ---
 
     def _on_test_key(self) -> None:
-        key = self._api_key_edit.text().strip() or self.cfg.effective_api_key()
+        pid = self._draft_provider
+        meta = PROVIDERS.get(pid, PROVIDERS["gemini"])
+        self._stash_provider_draft(pid)
+        key = self._draft_keys.get(pid, "") or self.cfg.effective_api_key(pid)
+        base_url = self._draft_base_urls.get(pid, "") or self.cfg.effective_base_url(pid)
         self._test_key_btn.setEnabled(False)
         self._test_key_btn.setText("Testing…")
-        self._key_test_status.setText("Connecting to Gemini API and listing models…")
+        self._key_test_status.setText(f"Connecting to {meta['label']} and listing models…")
         self._key_test_status.setStyleSheet("font-size: 11px; color: #1D4ED8;")
 
         def _worker() -> None:
-            ok, msg, agents, lives = discover_models(key)
-            self.bridge.models_discovered.emit(ok, msg, agents, lives)
+            ok, msg, agents, lives = discover_provider_models(pid, key, base_url)
+            self.bridge.models_discovered.emit(pid, ok, msg, agents, lives)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_models_discovered(self, ok: bool, msg: str, agents: list, lives: list) -> None:
+    def _on_models_discovered(self, pid: str, ok: bool, msg: str, agents: list, lives: list) -> None:
+        cur_meta = PROVIDERS.get(self._draft_provider, PROVIDERS["gemini"])
         self._test_key_btn.setEnabled(True)
-        self._test_key_btn.setText("Test Key && Discover Models")
-        self._key_test_status.setText(msg)
-        self._key_test_status.setStyleSheet(
-            f"font-size: 11px; color: {'#065F46' if ok else '#BE123C'};"
+        self._test_key_btn.setText(
+            "Test Key && Discover Models" if cur_meta.get("needs_key", True) else "Test Endpoint && Discover Models"
         )
+        if pid == self._draft_provider:
+            self._key_test_status.setText(msg)
+            self._key_test_status.setStyleSheet(
+                f"font-size: 11px; color: {'#065F46' if ok else '#BE123C'};"
+            )
         if ok:
-            self.cfg.api_key = self._api_key_edit.text().strip() or self.cfg.api_key
-            self.cfg.discovered_agent_models = list(agents)
-            self.cfg.discovered_live_models = list(lives)
-            if agents and self.cfg.agent_model not in agents:
-                self.cfg.agent_model = agents[0]
-            if lives and self.cfg.live_model not in lives:
-                self.cfg.live_model = lives[0]
+            draft_k = self._draft_keys.get(pid, "").strip()
+            if draft_k:
+                self.cfg.set_provider_key(pid, draft_k)
+            draft_u = self._draft_base_urls.get(pid, "").strip()
+            if draft_u:
+                self.cfg.provider_base_urls[pid] = draft_u.rstrip("/")
+            self.cfg.set_provider_discovered_models(pid, list(agents))
+            if agents:
+                cur_m = self._draft_models.get(pid) or self.cfg.effective_agent_model(pid)
+                if cur_m not in agents:
+                    self._draft_models[pid] = agents[0]
+                    self.cfg.set_provider_model(pid, agents[0])
+            if pid == "gemini" and lives:
+                self.cfg.discovered_live_models = list(lives)
+                if self.cfg.live_model not in lives:
+                    self.cfg.live_model = lives[0]
             self.cfg.save()
-            self._populate_model_combos()
+            if pid == self._draft_provider:
+                self._populate_model_combos(pid)
             self._refresh_key_badge()
 
     def _save_settings_from_ui(self) -> None:
-        self.cfg.api_key = self._api_key_edit.text().strip()
-        self.cfg.agent_model = self._agent_model_combo.currentText().strip() or self.cfg.agent_model
+        pid = self._draft_provider if self._draft_provider in PROVIDERS else "gemini"
+        self._stash_provider_draft(pid)
+        self.cfg.provider = pid
+        for p_id in PROVIDER_IDS:
+            if p_id in self._draft_keys:
+                self.cfg.set_provider_key(p_id, self._draft_keys[p_id])
+            if p_id in self._draft_base_urls:
+                val = self._draft_base_urls[p_id].strip().rstrip("/")
+                if val and val != str(PROVIDERS[p_id].get("default_base_url", "")).rstrip("/"):
+                    self.cfg.provider_base_urls[p_id] = val
+                elif val == str(PROVIDERS[p_id].get("default_base_url", "")).rstrip("/"):
+                    self.cfg.provider_base_urls.pop(p_id, None)
+            if p_id in self._draft_models and self._draft_models[p_id]:
+                self.cfg.set_provider_model(p_id, self._draft_models[p_id])
+
         self.cfg.live_model = self._live_model_combo.currentText().strip() or self.cfg.live_model
         self.cfg.voice = self._voice_combo.currentText()
         tts_v = self._tts_voice_combo.currentData()
@@ -1739,7 +1940,7 @@ class SkyglassHUD(QWidget):
         self.overlay.set_monitor(mon)
         self.overlay.set_exclude_from_capture(self.cfg.exclude_from_capture)
         set_window_exclude_from_capture(int(self.winId()), self.cfg.exclude_from_capture)
-        self._display_badge.setText(f"{mon.width}×{mon.height} · {self.cfg.speed_profile.upper()}")
+        self._refresh_display_badge()
 
         self.controller.safety_level = self.cfg.safety_level
         self.set_mouse_override(self.cfg.mouse_override_enabled, save=False)
